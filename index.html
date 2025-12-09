@@ -1,0 +1,534 @@
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+let scene, camera, renderer, particles, composer, controls;
+let time = 0;
+let isAnimationEnabled = true;
+let currentTheme = 'molten';
+let morphTarget = 0;
+let morphProgress = 0;
+
+const particleCount = 10000; // reduz se precisar de mais performance
+
+const themes = {
+  molten: {
+    name: 'Molten',
+    colors: [
+      new THREE.Color(0xff4800),
+      new THREE.Color(0xff8c00),
+      new THREE.Color(0xd73a00),
+      new THREE.Color(0x3d1005),
+      new THREE.Color(0xffc600)
+    ],
+    bloom: { strength: 0.35, radius: 0.45, threshold: 0.7 }
+  },
+  cosmic: {
+    name: 'Cosmic',
+    colors: [
+      new THREE.Color(0x6a0dad),
+      new THREE.Color(0x9370db),
+      new THREE.Color(0x4b0082),
+      new THREE.Color(0x8a2be2),
+      new THREE.Color(0xdda0dd)
+    ],
+    bloom: { strength: 0.4, radius: 0.5, threshold: 0.65 }
+  },
+  emerald: {
+    name: 'Emerald',
+    colors: [
+      new THREE.Color(0x00ff7f),
+      new THREE.Color(0x3cb371),
+      new THREE.Color(0x2e8b57),
+      new THREE.Color(0x00fa9a),
+      new THREE.Color(0x98fb98)
+    ],
+    bloom: { strength: 0.3, radius: 0.6, threshold: 0.75 }
+  }
+};
+
+document.addEventListener('DOMContentLoaded', init);
+
+/* ---------------------------
+   PATHS (star + heart)
+   --------------------------- */
+function createStarPath(particleIndex, totalParticles) {
+  const numStarPoints = 5;
+  const outerRadius = 35;
+  const innerRadius = 15;
+  const scale = 1.0;
+  const zDepth = 4;
+
+  const starVertices = [];
+  for (let i = 0; i < numStarPoints; i++) {
+    let angle = (i / numStarPoints) * Math.PI * 2 - Math.PI / 2;
+    starVertices.push(new THREE.Vector2(outerRadius * Math.cos(angle), outerRadius * Math.sin(angle)));
+    angle += Math.PI / numStarPoints;
+    starVertices.push(new THREE.Vector2(innerRadius * Math.cos(angle), innerRadius * Math.sin(angle)));
+  }
+
+  const numSegments = starVertices.length;
+  const t_path = (particleIndex / totalParticles) * numSegments;
+  const segmentIndex = Math.floor(t_path) % numSegments;
+  const segmentProgress = t_path - Math.floor(t_path);
+
+  const startVertex = starVertices[segmentIndex];
+  const endVertex = starVertices[(segmentIndex + 1) % numSegments];
+
+  const x = THREE.MathUtils.lerp(startVertex.x, endVertex.x, segmentProgress);
+  const y = THREE.MathUtils.lerp(startVertex.y, endVertex.y, segmentProgress);
+  const z = Math.sin((particleIndex / totalParticles) * Math.PI * 4) * (zDepth / 2);
+
+  return new THREE.Vector3(x * scale, y * scale, z);
+}
+
+function createHeartPath(particleIndex, totalParticles) {
+  // param t -> 0..2PI
+  const t = (particleIndex / totalParticles) * Math.PI * 2;
+  const scale = 2.2;
+
+  // fórmula clássica do coração (organizada em múltiplas linhas)
+  const x = 16 * Math.pow(Math.sin(t), 3);
+  const y =
+    13 * Math.cos(t)
+    - 5 * Math.cos(2 * t)
+    - 2 * Math.cos(3 * t)
+    - Math.cos(4 * t);
+
+  const finalX = x * scale;
+  const finalY = y * scale;
+  const z = Math.sin(t * 4) * 2;
+
+  return new THREE.Vector3(finalX, finalY, z);
+}
+
+/* ---------------------------
+   INICIALIZAÇÃO
+   --------------------------- */
+function init() {
+  scene = new THREE.Scene();
+
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1500);
+  camera.position.z = 90;
+
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  document.getElementById('container').appendChild(renderer.domElement);
+
+  createUI();
+
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.04;
+  controls.rotateSpeed = 0.3;
+  controls.minDistance = 30;
+  controls.maxDistance = 300;
+  controls.enablePan = false;
+  controls.autoRotate = false;
+  controls.autoRotateSpeed = 0.15;
+
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+  composer.addPass(bloomPass);
+  composer.addPass(new OutputPass());
+  scene.userData.bloomPass = bloomPass;
+
+  createParticleSystem();
+
+  window.addEventListener('resize', onWindowResize);
+
+  setTheme(currentTheme);
+  animate();
+}
+
+/* ---------------------------
+   UI (sem alterações lógicas)
+   --------------------------- */
+function createUI() {
+  const controlsDiv = document.getElementById('controls');
+  if (!controlsDiv) return;
+  controlsDiv.innerHTML = '';
+
+  const themeSelector = document.createElement('div');
+  themeSelector.id = 'theme-selector';
+  Object.keys(themes).forEach((themeKey) => {
+    const button = document.createElement('button');
+    button.className = 'theme-btn';
+    button.dataset.theme = themeKey;
+    button.textContent = themes[themeKey].name;
+    button.addEventListener('click', () => setTheme(themeKey));
+    themeSelector.appendChild(button);
+  });
+  controlsDiv.appendChild(themeSelector);
+
+  const separator1 = document.createElement('div');
+  separator1.className = 'separator';
+  controlsDiv.appendChild(separator1);
+
+  const actionSelector = document.createElement('div');
+  actionSelector.id = 'action-selector';
+
+  const morphBtn = document.createElement('button');
+  morphBtn.className = 'action-btn';
+  morphBtn.textContent = 'Morph';
+  morphBtn.addEventListener('click', () => {
+    morphBtn.classList.toggle('active');
+    morphTarget = morphTarget === 0 ? 1 : 0;
+  });
+  actionSelector.appendChild(morphBtn);
+  controlsDiv.appendChild(actionSelector);
+
+  const separator2 = document.createElement('div');
+  separator2.className = 'separator';
+  controlsDiv.appendChild(separator2);
+
+  const toggleOption = document.createElement('div');
+  toggleOption.className = 'toggle-option';
+
+  const toggleLabel = document.createElement('label');
+  toggleLabel.className = 'toggle-switch';
+
+  const toggleInput = document.createElement('input');
+  toggleInput.type = 'checkbox';
+  toggleInput.id = 'animateToggle';
+  toggleInput.checked = true;
+  toggleInput.addEventListener('change', (e) => {
+    isAnimationEnabled = e.target.checked;
+  });
+
+  const toggleSlider = document.createElement('span');
+  toggleSlider.className = 'toggle-slider';
+
+  toggleLabel.appendChild(toggleInput);
+  toggleLabel.appendChild(toggleSlider);
+
+  const labelForToggle = document.createElement('label');
+  labelForToggle.htmlFor = 'animateToggle';
+  labelForToggle.textContent = 'Animate';
+
+  toggleOption.appendChild(toggleLabel);
+  toggleOption.appendChild(labelForToggle);
+  controlsDiv.appendChild(toggleOption);
+}
+
+/* ---------------------------
+   PARTICLE SYSTEM (refatorado)
+   --------------------------- */
+function createParticleSystem() {
+  const geometry = new THREE.BufferGeometry();
+
+  // buffers
+  const positions = new Float32Array(particleCount * 3);
+  const colors = new Float32Array(particleCount * 3);      // will be updated each frame (brightness)
+  const baseColors = new Float32Array(particleCount * 3);  // constant base color per particle
+  const sizes = new Float32Array(particleCount);
+  const baseSizes = new Float32Array(particleCount);
+
+  const starPositions = new Float32Array(particleCount * 3);
+  const heartPositions = new Float32Array(particleCount * 3);
+  const disintegrationOffsets = new Float32Array(particleCount * 3);
+  const jitterOffsets = new Float32Array(particleCount * 3); // deterministic per particle jitter
+
+  // precompute per-particle constants (once)
+  const rng = mulberry32(12345); // deterministic RNG so morph looks consistent between reloads
+  for (let i = 0; i < particleCount; i++) {
+    const i3 = i * 3;
+
+    const starPos = createStarPath(i, particleCount);
+    const heartPos = createHeartPath(i, particleCount);
+
+    // initial positions start at star
+    positions[i3] = starPos.x;
+    positions[i3 + 1] = starPos.y;
+    positions[i3 + 2] = starPos.z;
+
+    starPositions[i3] = starPos.x;
+    starPositions[i3 + 1] = starPos.y;
+    starPositions[i3 + 2] = starPos.z;
+
+    heartPositions[i3] = heartPos.x;
+    heartPositions[i3 + 1] = heartPos.y;
+    heartPositions[i3 + 2] = heartPos.z;
+
+    // base color & size: compute once
+    const attr = computeBaseAttributes(i, rng);
+    baseColors[i3] = attr.color.r;
+    baseColors[i3 + 1] = attr.color.g;
+    baseColors[i3 + 2] = attr.color.b;
+    colors[i3] = baseColors[i3];
+    colors[i3 + 1] = baseColors[i3 + 1];
+    colors[i3 + 2] = baseColors[i3 + 2];
+
+    baseSizes[i] = attr.size;
+    sizes[i] = baseSizes[i];
+
+    // offsets for 'disintegration' effect
+    const offsetStrength = 30 + rng() * 40;
+    const phi = rng() * Math.PI * 2;
+    const theta = Math.acos(2 * rng() - 1);
+
+    disintegrationOffsets[i3] = Math.sin(theta) * Math.cos(phi) * offsetStrength;
+    disintegrationOffsets[i3 + 1] = Math.sin(theta) * Math.sin(phi) * offsetStrength;
+    disintegrationOffsets[i3 + 2] = Math.cos(theta) * offsetStrength * 0.5;
+
+    // jitter offsets static (applied during animation for natural motion)
+    jitterOffsets[i3] = (rng() - 0.5) * 0.25;
+    jitterOffsets[i3 + 1] = (rng() - 0.5) * 0.25;
+    jitterOffsets[i3 + 2] = (rng() - 0.5) * 0.12;
+  }
+
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geometry.setAttribute('baseColor', new THREE.BufferAttribute(baseColors, 3));
+  geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+  geometry.setAttribute('baseSize', new THREE.BufferAttribute(baseSizes, 1));
+  geometry.setAttribute('starPosition', new THREE.BufferAttribute(starPositions, 3));
+  geometry.setAttribute('heartPosition', new THREE.BufferAttribute(heartPositions, 3));
+  geometry.setAttribute('disintegrationOffset', new THREE.BufferAttribute(disintegrationOffsets, 3));
+  geometry.setAttribute('jitterOffset', new THREE.BufferAttribute(jitterOffsets, 3));
+
+  const texture = createParticleTexture(); // glow disk
+  const material = new THREE.PointsMaterial({
+    size: 2.8,
+    map: texture,
+    vertexColors: true,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    sizeAttenuation: true,
+    alphaTest: 0.01
+  });
+
+  particles = new THREE.Points(geometry, material);
+  scene.add(particles);
+}
+
+/* deterministic RNG helper */
+function mulberry32(a) {
+  return function() {
+    let t = a += 0x6D2B79F5;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+}
+
+/* precompute base color & size (only once) */
+function computeBaseAttributes(i, rng) {
+  const t = i / particleCount;
+  const colorPalette = themes[currentTheme].colors;
+
+  // color mixing across palette (deterministic-ish)
+  const colorProgress = (t * colorPalette.length * 1.5) % colorPalette.length;
+  const colorIndex1 = Math.floor(colorProgress);
+  const colorIndex2 = (colorIndex1 + 1) % colorPalette.length;
+  const blendFactor = colorProgress - colorIndex1;
+
+  const color1 = colorPalette[colorIndex1];
+  const color2 = colorPalette[colorIndex2];
+  const baseColor = new THREE.Color().lerpColors(color1, color2, blendFactor);
+
+  const color = baseColor.clone().multiplyScalar(0.7 + rng() * 0.6);
+  const size = 0.6 + rng() * 0.6;
+
+  return { color, size };
+}
+
+/* small glow disk texture */
+function createParticleTexture() {
+  const canvas = document.createElement('canvas');
+  const size = 64;
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = size * 0.45;
+
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.2, 'rgba(255,220,200,0.95)');
+  grad.addColorStop(0.55, 'rgba(255,140,80,0.6)');
+  grad.addColorStop(1, 'rgba(255,120,60,0)');
+
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  return texture;
+}
+
+/* ---------------------------
+   ANIMAÇÃO DE PARTÍCULAS (usando atributos pré-calculados)
+   --------------------------- */
+function animateParticles() {
+  if (!particles || !isAnimationEnabled) return;
+
+  const positions = particles.geometry.attributes.position.array;
+  const starPositions = particles.geometry.attributes.starPosition.array;
+  const heartPositions = particles.geometry.attributes.heartPosition.array;
+  const particleColors = particles.geometry.attributes.color.array;
+  const baseColors = particles.geometry.attributes.baseColor.array;
+  const particleSizes = particles.geometry.attributes.size.array;
+  const baseSizes = particles.geometry.attributes.baseSize.array;
+  const disintegrationOffsets = particles.geometry.attributes.disintegrationOffset.array;
+  const jitterOffsets = particles.geometry.attributes.jitterOffset.array;
+
+  morphProgress += (morphTarget - morphProgress) * 0.06; // slightly snappier
+
+  // cycle setup
+  const disintegrationCycleTime = 20.0;
+  for (let i = 0; i < particleCount; i++) {
+    const i3 = i * 3;
+    const iSize = i;
+
+    // home position = lerp(star, heart, morphProgress)
+    const homeX = THREE.MathUtils.lerp(starPositions[i3], heartPositions[i3], morphProgress);
+    const homeY = THREE.MathUtils.lerp(starPositions[i3 + 1], heartPositions[i3 + 1], morphProgress);
+    const homeZ = THREE.MathUtils.lerp(starPositions[i3 + 2], heartPositions[i3 + 2], morphProgress);
+
+    const particleCycleOffset = (i / particleCount) * disintegrationCycleTime * 0.5;
+    const cycleProgress = ((time * 0.6 + particleCycleOffset) % disintegrationCycleTime) / disintegrationCycleTime;
+
+    // phases: stable -> disintegrate (ease out) -> hold -> reintegrate (ease in)
+    let disintegrationAmount = 0;
+    const stablePhaseEnd = 0.45;
+    const disintegrateFullPhase = 0.65;
+    const holdPhaseEnd = 0.8;
+
+    if (cycleProgress < stablePhaseEnd) {
+      disintegrationAmount = 0;
+    } else if (cycleProgress < disintegrateFullPhase) {
+      const x = (cycleProgress - stablePhaseEnd) / (disintegrateFullPhase - stablePhaseEnd);
+      disintegrationAmount = easeOutCubic(x); // smoother exit
+    } else if (cycleProgress < holdPhaseEnd) {
+      disintegrationAmount = 1.0;
+    } else {
+      const x = (cycleProgress - holdPhaseEnd) / (1.0 - holdPhaseEnd);
+      disintegrationAmount = 1.0 - easeInCubic(x); // smooth return
+    }
+
+    // target (aplica disintegration offset e jitter)
+    let targetX = homeX;
+    let targetY = homeY;
+    let targetZ = homeZ;
+    let lerpFactor = 0.085;
+
+    if (disintegrationAmount > 0.001) {
+      targetX = homeX + disintegrationOffsets[i3] * disintegrationAmount;
+      targetY = homeY + disintegrationOffsets[i3 + 1] * disintegrationAmount;
+      targetZ = homeZ + disintegrationOffsets[i3 + 2] * disintegrationAmount;
+      lerpFactor = 0.04 + disintegrationAmount * 0.03;
+    }
+
+    // add small animated jitter (time-based) + static jitter offset
+    const jitterTimeFactor = Math.sin(time * 3 + i * 0.12) * 0.12;
+    targetX += jitterOffsets[i3] + jitterTimeFactor;
+    targetY += jitterOffsets[i3 + 1] + Math.cos(time * 2 + i * 0.07) * 0.08;
+    targetZ += jitterOffsets[i3 + 2] + Math.sin(time * 5 + i * 0.21) * 0.06;
+
+    // lerp positions smoothly
+    positions[i3] += (targetX - positions[i3]) * lerpFactor;
+    positions[i3 + 1] += (targetY - positions[i3 + 1]) * lerpFactor;
+    positions[i3 + 2] += (targetZ - positions[i3 + 2]) * lerpFactor;
+
+    // brightness oscillation modulated by disintegrationAmount
+    const baseR = baseColors[i3], baseG = baseColors[i3 + 1], baseB = baseColors[i3 + 2];
+    let brightness = (0.75 + Math.sin((i / particleCount) * Math.PI * 7 + time * 1.3) * 0.25);
+    brightness *= 1.0 - disintegrationAmount * 0.7;
+    brightness *= 0.9 + Math.sin(time * 4 + i * 0.44) * 0.08;
+
+    particleColors[i3] = baseR * brightness;
+    particleColors[i3 + 1] = baseG * brightness;
+    particleColors[i3 + 2] = baseB * brightness;
+
+    // size modulated lightly
+    let currentSize = baseSizes[iSize] * (1 - disintegrationAmount * 0.9);
+    currentSize *= 0.85 + Math.sin(time * 5 + i * 0.33) * 0.18;
+    particleSizes[iSize] = Math.max(0.05, currentSize);
+  }
+
+  particles.geometry.attributes.position.needsUpdate = true;
+  particles.geometry.attributes.color.needsUpdate = true;
+  particles.geometry.attributes.size.needsUpdate = true;
+}
+
+/* easing helpers */
+function easeOutCubic(x) { return 1 - Math.pow(1 - x, 3); }
+function easeInCubic(x) { return x * x * x; }
+
+/* ---------------------------
+   RESIZE / THEME / UPDATE
+   --------------------------- */
+function onWindowResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function setTheme(themeName) {
+  if (!themes[themeName]) return;
+  currentTheme = themeName;
+
+  document.body.className = `theme-${currentTheme}`;
+  document.querySelectorAll('.theme-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.theme === themeName);
+  });
+
+  const theme = themes[currentTheme];
+  const bloomPass = scene.userData.bloomPass;
+  if (bloomPass) {
+    bloomPass.strength = theme.bloom.strength;
+    bloomPass.radius = theme.bloom.radius;
+    bloomPass.threshold = theme.bloom.threshold;
+  }
+
+  // update precomputed baseColors/baseSizes in geometry
+  updateParticleColorsAndSizes();
+}
+
+function updateParticleColorsAndSizes() {
+  if (!particles) return;
+  const geom = particles.geometry;
+  const baseColorAttr = geom.attributes.baseColor;
+  const baseSizeAttr = geom.attributes.baseSize;
+
+  // recompute base attributes if theme changed (only once)
+  const rng = mulberry32(12345);
+  for (let i = 0; i < particleCount; i++) {
+    const i3 = i * 3;
+    const attr = computeBaseAttributes(i, rng);
+    baseColorAttr.array[i3] = attr.color.r;
+    baseColorAttr.array[i3 + 1] = attr.color.g;
+    baseColorAttr.array[i3 + 2] = attr.color.b;
+    baseSizeAttr.array[i] = attr.size;
+  }
+
+  geom.attributes.baseColor.needsUpdate = true;
+  geom.attributes.baseSize.needsUpdate = true;
+}
+
+/* ---------------------------
+   LOOP
+   --------------------------- */
+function animate() {
+  requestAnimationFrame(animate);
+  time += 0.02;
+  controls.update();
+
+  if (isAnimationEnabled) {
+    animateParticles();
+  }
+
+  composer.render();
+}
